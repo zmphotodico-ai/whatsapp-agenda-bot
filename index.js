@@ -28,6 +28,9 @@ const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "5511995540293@c.us";
 // Números autorizados a AGENDAR (admin + estúdio). Podem ser definidos na env AGENDADORES (separados por vírgula).
 const AGENDADORES = (process.env.AGENDADORES || "186564957212720@lid")
   .split(",").map(s => s.trim()).filter(Boolean);
+
+// Para onde vai o relatório diário automático das 8h (WhatsApp principal do estúdio)
+const CHAT_MATINAL = process.env.CHAT_MATINAL || AGENDADORES[0] || ADMIN_CHAT_ID;
 // o admin também sempre pode agendar
 function podeAgendar(chatId) {
   return chatId === ADMIN_CHAT_ID || AGENDADORES.includes(chatId);
@@ -506,6 +509,19 @@ async function moverParaCancelados(ev, calIdOrigem) {
   await calendar.events.delete({ calendarId: calIdOrigem, eventId: ev.id });
 }
 
+// detecta se um evento "sem telefone" tem um número parecido com um de teste,
+// só faltando o DDD (ex.: "973776098" quando o de teste é "5511973776098")
+function possivelNumeroTesteIncompleto(ev) {
+  const texto = (ev.summary || "") + " " + (ev.description || "");
+  const trechosDigitos = texto.match(/\d{7,}/g) || [];
+  for (const trecho of trechosDigitos) {
+    for (const numTeste of NUMEROS_TESTE) {
+      if (numTeste.endsWith(trecho)) return numTeste;
+    }
+  }
+  return null;
+}
+
 // roda o ensaio. Se marcar=true, escreve [cobrado Nx] na descrição (só no automático das 8h)
 async function rodarEnsaioConfirmacoes(marcar = false, destino = ADMIN_CHAT_ID) {
   await sendMessage(destino, `🧪 MODO ENSAIO${marcar ? " (automático)" : ""}: procurando reservas 'pré'...`);
@@ -541,6 +557,7 @@ async function rodarEnsaioConfirmacoes(marcar = false, destino = ADMIN_CHAT_ID) 
   await sendMessage(destino, `Encontrei ${paraCobrar.length} reserva(s) a cobrar, agrupadas em ${totalClientes} cliente(s). NADA foi enviado ao cliente. 👇`);
 
   let marc1 = 0, marc2 = 0;
+  const falhas = []; // registra falhas de envio real e casos de telefone inválido em números de teste
 
   // marca uma lista de eventos (só se marcar=true)
   async function marcarLista(eventos) {
@@ -564,6 +581,7 @@ async function rodarEnsaioConfirmacoes(marcar = false, destino = ADMIN_CHAT_ID) 
         const telEnvio = numeroTesteConfirmado(tel) || tel;
         const sucesso = await sendMessage(telefoneParaChatId(telEnvio), msg);
         const status = sucesso ? "✅ Enviado com sucesso" : "❌ FALHOU ao enviar (número pode não ter WhatsApp ou formato incorreto)";
+        if (!sucesso) falhas.push(`${telEnvio} — falha no envio (${eventos[0].ev.summary || "sem título"})`);
         await sendMessage(destino, `🧪 [TESTE REAL] ${status} para ${telEnvio}${qtd}:\n\n${msg}`);
       } else {
         await sendMessage(destino, `━━━━━━━━━━\n📞 ${tel}${qtd}\n\n✉️ Mensagem:\n${msg}`);
@@ -579,7 +597,13 @@ async function rodarEnsaioConfirmacoes(marcar = false, destino = ADMIN_CHAT_ID) 
   for (const item of semTelefone) {
     try {
       const msg = montarMensagemAgrupada([item]);
-      await sendMessage(destino, `━━━━━━━━━━\n📞 ⚠️ SEM telefone — ${item.ev.summary || "(sem título)"}\n\n✉️ Mensagem:\n${msg}`);
+      const possivel = possivelNumeroTesteIncompleto(item.ev);
+      if (possivel) {
+        falhas.push(`${possivel} — telefone incompleto no evento "${item.ev.summary || "sem título"}" (faltou o DDD, envio NÃO foi feito)`);
+        await sendMessage(destino, `⚠️ ATENÇÃO: "${item.ev.summary || "(sem título)"}" parece ser do número de teste ${possivel}, mas o telefone está incompleto (faltando DDD). NÃO foi possível enviar de verdade.\n\n✉️ Mensagem que seria enviada:\n${msg}`);
+      } else {
+        await sendMessage(destino, `━━━━━━━━━━\n📞 ⚠️ SEM telefone — ${item.ev.summary || "(sem título)"}\n\n✉️ Mensagem:\n${msg}`);
+      }
     } catch (e) {
       await sendMessage(destino, `⚠️ Erro ao processar "${item.ev.summary || "(sem título)"}": ${e.message}`);
     }
@@ -597,13 +621,16 @@ async function rodarEnsaioConfirmacoes(marcar = false, destino = ADMIN_CHAT_ID) 
       if (ehNumeroDeTeste(tel)) {
         // AÇÃO REAL: envia a mensagem de verdade (com a variante correta) e move o evento para Cancelados
         const telEnvio = numeroTesteConfirmado(tel) || tel;
-        await sendMessage(telefoneParaChatId(telEnvio), msgCliente);
+        const sucesso = await sendMessage(telefoneParaChatId(telEnvio), msgCliente);
+        if (!sucesso) falhas.push(`${telEnvio} — falha no CANCELAMENTO (${ev.summary || "sem título"})`);
         await moverParaCancelados(ev, calId);
         await sendMessage(destino,
           `🧪 [TESTE REAL] CANCELAMENTO executado para ${telEnvio}\n📌 ${ev.summary || "(sem título)"}\n\n` +
-          `✅ Mensagem enviada ao cliente.\n✅ Evento movido para a agenda Cancelados.`
+          `${sucesso ? "✅" : "❌"} Mensagem ${sucesso ? "enviada" : "NÃO enviada (falhou)"} ao cliente.\n✅ Evento movido para a agenda Cancelados.`
         );
       } else {
+        const possivel = possivelNumeroTesteIncompleto(ev);
+        if (possivel) falhas.push(`${possivel} — telefone incompleto no CANCELAMENTO (${ev.summary || "sem título"})`);
         const bloco =
           `🛑 ENSAIO — CANCELAMENTO\n📌 ${ev.summary || "(sem título)"}\n\n` +
           `Esta reserva atingiu 2 avisos. Agora eu:\n` +
@@ -624,7 +651,10 @@ async function rodarEnsaioConfirmacoes(marcar = false, destino = ADMIN_CHAT_ID) 
   const resumoCancel = paraCancelar.length
     ? `\n🛑 ${paraCancelar.length} reserva(s) no estágio de cancelamento (simulado).`
     : "";
-  await sendMessage(destino, `✅ Fim do ensaio.${resumoMarca}${resumoCancel}`);
+  const resumoFalhas = falhas.length
+    ? `\n\n⚠️ *ATENÇÃO — ${falhas.length} PROBLEMA(S) DE ENVIO:*\n${falhas.map(f => `• ${f}`).join("\n")}`
+    : "";
+  await sendMessage(destino, `✅ Fim do ensaio.${resumoMarca}${resumoCancel}${resumoFalhas}`);
 }
 
 // =============================
@@ -1203,7 +1233,17 @@ client.on('message', async (msg) => {
       }
     }
 
-    // Se o bot estiver pausado/desativado, ignora as mensagens e deixa você falar livremente
+    // 📩 REPASSE AO WHATSAPP PRINCIPAL — qualquer mensagem de um CLIENTE (não admin, não agendador,
+    // não comando "!") é encaminhada para o WhatsApp principal, mesmo com o respondedor desligado.
+    // Isso permite à equipe ver e agir manualmente (ex.: cliente pede para cancelar).
+    const ehEquipe = (chatId === ADMIN_CHAT_ID || AGENDADORES.includes(chatId));
+    if (!ehEquipe && !textoMensagem.startsWith('!')) {
+      const contactCliente = await msg.getContact();
+      const nomeCliente = contactCliente.pushname || chatId.replace(/@.*/, "");
+      await sendMessage(CHAT_MATINAL, `📩 *Mensagem de cliente* — ${nomeCliente}:\n${msg.body}`);
+    }
+
+    // Se o bot estiver pausado/desativado, já repassamos acima; não responde automaticamente
     if (!botAtivo) return;
 
     // Comportamento normal quando ativo
@@ -1216,10 +1256,7 @@ client.on('message', async (msg) => {
 
     const resposta = await gerarRespostaGemini(chatId, msg.body, nome);
     await sendMessage(chatId, resposta);
-
-    if (chatId !== ADMIN_CHAT_ID) {
-      await sendMessage(ADMIN_CHAT_ID, `👤 ${nome}: ${msg.body}\n🤖 Bot: ${resposta}`);
-    }
+    await sendMessage(CHAT_MATINAL, `🤖 Bot respondeu para ${nome}:\n${resposta}`);
   } catch (e) { console.error(e); }
 });
 
@@ -1262,7 +1299,7 @@ cron.schedule('0 8 * * *', async () => {
       console.log("WhatsApp não conectado, ensaio adiado.");
       return;
     }
-    await rodarEnsaioConfirmacoes(true); // automático das 8h: marca [cobrado Nx] na agenda
+    await rodarEnsaioConfirmacoes(true, CHAT_MATINAL); // automático das 8h: marca [cobrado Nx] na agenda
   } catch (e) {
     console.error("Erro no ensaio automático:", e.message);
   }
