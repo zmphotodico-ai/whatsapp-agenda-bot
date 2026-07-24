@@ -313,6 +313,8 @@ async function coletarEventosPre(diasFrente = 360) {
         const alvo = normalizar((ev.summary || "") + " " + (ev.description || ""));
         // pula clientes com combinado diferente (marcados com zm, #zm, # zm, ZM...)
         if (/#?\s*\bzm\b/.test(alvo)) continue;
+        // pula reservas já confirmadas como pagas via !confirmarpagamento
+        if (/\[pago\b/.test(alvo)) continue;
         if (/\bpre\b/.test(alvo)) { // considera "pré" quando aparece como palavra
           achados.push({ ev, calId });
         }
@@ -398,6 +400,43 @@ function montarMensagemAgrupada(eventos) {
 }
 
 // testa o envio de verdade para UM telefone específico (útil para depurar sem mexer nos outros)
+// confirma pagamento de todas as reservas "pré" de um telefone: marca [pago] na descrição
+// (não apaga nada; a partir daí o robô para de cobrar essas reservas)
+async function confirmarPagamento(telBusca, valor, destino = ADMIN_CHAT_ID) {
+  const alvo = telBusca.replace(/\D/g, "");
+  const variantesAlvo = variantesTelefone(alvo);
+  const achados = await coletarEventosPre(360);
+  const encontrados = achados.filter(({ ev }) => {
+    const tel = extrairTelefone((ev.summary || "") + " " + (ev.description || ""));
+    return tel && variantesAlvo.includes(tel);
+  });
+
+  if (encontrados.length === 0) {
+    await sendMessage(destino, `🔍 Nenhuma reserva "pré" encontrada para o telefone "${telBusca}". Nada foi confirmado.`);
+    return;
+  }
+
+  const hoje = new Date().toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+  let confirmadas = 0;
+  const linhas = [];
+  for (const { ev, calId } of encontrados) {
+    try {
+      const novaDesc = (ev.description || "") + `\n[pago R$${valor} - ${hoje}]`;
+      await calendar.events.patch({
+        calendarId: calId,
+        eventId: ev.id,
+        requestBody: { description: novaDesc },
+      });
+      confirmadas++;
+      linhas.push(`📌 ${ev.summary || "(sem título)"}`);
+    } catch (e) {
+      console.error("Erro ao confirmar pagamento no evento", ev.id, e.message);
+    }
+  }
+
+  await sendMessage(destino, `✅ *Pagamento confirmado!*\n${confirmadas} reserva(s) marcada(s) como paga (R$${valor}):\n${linhas.join("\n")}\n\nO robô não vai mais cobrar essas reservas.`);
+}
+
 async function testarUmNumero(telBusca, destino = ADMIN_CHAT_ID) {
   const alvo = telBusca.replace(/\D/g, "");
   const variantesAlvo = variantesTelefone(alvo);
@@ -671,11 +710,10 @@ CLIENTE: ${nomeUsuario}.
 🚨 REGRAS DE OURO (NUNCA IGNORE):
 1. MÍNIMO: 2 horas de locação.
 2. DISPONIBILIDADE: Consulte SEMPRE a agenda abaixo. Se estiver livre, ofereça.
-3. PREÇOS BELA VISTA: R$ 50/hora (1-2 pessoas).
-4. PREÇOS ACLIMAÇÃO: Seg-Sex R$ 70/hora | Fim de Semana R$ 80/hora. (AB junto: R$ 100/110).
-5. GRUPOS 9-12 PESSOAS: Apenas Estúdio AB na Aclimação por R$ 160/hora.
-6. SINAL: R$ 50 (até 3h) ou 1/3 do valor (4h ou mais). PIX CNPJ: 43.345.289/0001-93.
-7. TARIFA NOTURNA: Após as 21h os valores mudam. Sempre avise isso se o cliente quiser horários tarde da noite.
+3. PREÇOS: NÃO cite valores de memória — os preços podem mudar. Para QUALQUER pergunta de preço, direcione ao PDF oficial (link abaixo). Só depois de o cliente ver o PDF, se ele já souber estúdio/horário/data, você pode calcular o SINAL usando a fórmula da regra 6.
+4. GRUPOS 9-12 PESSOAS: Apenas Estúdio AB na Aclimação (consulte o PDF para o valor).
+5. SINAL: sempre 1/3 do valor total da locação, arredondado para baixo em múltiplos de R$10, com mínimo de R$50. PIX CNPJ: 43.345.289/0001-93.
+6. TARIFA NOTURNA: Após as 21h os valores mudam. Sempre avise isso se o cliente quiser horários tarde da noite, e direcione ao PDF para o valor exato.
 
 📄 INFORMAÇÕES E PDF (REGRA CRUCIAL):
 - SEMPRE que o cliente pedir valores, fotos, informações gerais ou perguntar "como funciona", você DEVE dizer que temos um PDF completo e enviar os links abaixo:
@@ -1214,6 +1252,18 @@ client.on('message', async (msg) => {
         }
         return;
       }
+      // 💰 confirma pagamento de todas as reservas "pré" de um telefone. Ex.: !confirmarpagamento 11999998888 210
+      if (textoMensagem.startsWith('!confirmarpagamento')) {
+        const partes = msg.body.trim().slice(20).trim().split(/\s+/);
+        const tel = partes[0];
+        const valor = partes[1];
+        if (!tel || !valor) {
+          await sendMessage(chatId, "Use: !confirmarpagamento [telefone] [valor]\nEx.: !confirmarpagamento 11999998888 210");
+        } else {
+          await confirmarPagamento(tel, valor, chatId);
+        }
+        return;
+      }
       // ❓ lista os comandos disponíveis
       if (textoMensagem === '!ajuda') {
         await sendMessage(chatId,
@@ -1223,6 +1273,7 @@ client.on('message', async (msg) => {
           "!semtelefone — lista reservas sem telefone\n" +
           "!buscar [nome] — busca reservas de um cliente\n" +
           "!testarnumero [telefone] — testa o envio real para um número específico\n" +
+          "!confirmarpagamento [telefone] [valor] — marca reservas como pagas (para de cobrar)\n" +
           "!agenda — mostra a agenda dos próximos 15 dias\n" +
           "!status — diz se o respondedor está ligado\n" +
           "!ativar / !desativar — liga/desliga o respondedor\n" +
@@ -1235,12 +1286,25 @@ client.on('message', async (msg) => {
 
     // 📩 REPASSE AO WHATSAPP PRINCIPAL — qualquer mensagem de um CLIENTE (não admin, não agendador,
     // não comando "!") é encaminhada para o WhatsApp principal, mesmo com o respondedor desligado.
-    // Isso permite à equipe ver e agir manualmente (ex.: cliente pede para cancelar).
+    // Isso permite à equipe ver e agir manualmente (ex.: cliente pede para cancelar, ou manda comprovante de PIX).
     const ehEquipe = (chatId === ADMIN_CHAT_ID || AGENDADORES.includes(chatId));
     if (!ehEquipe && !textoMensagem.startsWith('!')) {
       const contactCliente = await msg.getContact();
       const nomeCliente = contactCliente.pushname || chatId.replace(/@.*/, "");
-      await sendMessage(CHAT_MATINAL, `📩 *Mensagem de cliente* — ${nomeCliente}:\n${msg.body}`);
+
+      if (msg.hasMedia) {
+        // encaminha a mídia de verdade (ex.: comprovante de PIX em foto/PDF), com legenda de contexto
+        try {
+          const media = await msg.downloadMedia();
+          const legenda = `📩 *Mídia recebida de cliente* — ${nomeCliente}${msg.body ? `\n${msg.body}` : ""}`;
+          await client.sendMessage(CHAT_MATINAL, media, { caption: legenda });
+        } catch (e) {
+          console.error("Erro ao encaminhar mídia:", e.message);
+          await sendMessage(CHAT_MATINAL, `📩 *Mídia recebida de cliente* — ${nomeCliente} (⚠️ não consegui reenviar o arquivo, mas ele mandou algo — confira direto com o cliente)${msg.body ? `\n${msg.body}` : ""}`);
+        }
+      } else {
+        await sendMessage(CHAT_MATINAL, `📩 *Mensagem de cliente* — ${nomeCliente}:\n${msg.body}`);
+      }
     }
 
     // Se o bot estiver pausado/desativado, já repassamos acima; não responde automaticamente
