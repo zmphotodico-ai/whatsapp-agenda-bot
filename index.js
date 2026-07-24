@@ -1160,11 +1160,21 @@ async function consultarAgenda(argsTexto, destino) {
   }
 
   // MODO 3: período (semana, semana que vem, ou padrão 15 dias), com ou sem estúdio/unidade
-  const offsetDias = proximaSemana ? 7 : 0;
+  // "semana que vem" = da PRÓXIMA segunda-feira até o domingo seguinte (semana civil), não um deslocamento fixo de 7 dias
+  const diaSemanaTxt = new Date().toLocaleDateString("en-US", { timeZone: "America/Sao_Paulo", weekday: "short" });
+  const mapaDow = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  const hojeDow = mapaDow[diaSemanaTxt];
+  let diasAteProximaSegunda = ((1 - hojeDow) + 7) % 7;
+  if (diasAteProximaSegunda === 0) diasAteProximaSegunda = 7; // se hoje já é segunda, "semana que vem" é a próxima
+  const offsetDias = proximaSemana ? diasAteProximaSegunda : 0;
   const agora = new Date(Date.now() + offsetDias * 24 * 60 * 60 * 1000);
   const dias = semana ? 7 : 15;
   const limite = new Date(agora.getTime() + dias * 24 * 60 * 60 * 1000);
-  const rotuloPeriodo = proximaSemana ? "semana que vem" : (semana ? "próximos 7 dias" : `próximos ${dias} dias`);
+  const fimPeriodoParaRotulo = new Date(agora.getTime() + (dias - 1) * 24 * 60 * 60 * 1000);
+  const fmtCurto = (dt) => dt.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo", day: '2-digit', month: '2-digit' });
+  const rotuloPeriodo = proximaSemana
+    ? `semana que vem (${fmtCurto(agora)} a ${fmtCurto(fimPeriodoParaRotulo)})`
+    : (semana ? `próximos 7 dias (${fmtCurto(agora)} a ${fmtCurto(fimPeriodoParaRotulo)})` : `próximos ${dias} dias`);
   const rotulo = `${rotuloPeriodo}${rotuloFiltro}`;
 
   if (apenasLivre) {
