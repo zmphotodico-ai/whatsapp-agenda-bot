@@ -1167,7 +1167,13 @@ async function consultarAgenda(argsTexto, destino) {
   let diasAteProximaSegunda = ((1 - hojeDow) + 7) % 7;
   if (diasAteProximaSegunda === 0) diasAteProximaSegunda = 7; // se hoje já é segunda, "semana que vem" é a próxima
   const offsetDias = proximaSemana ? diasAteProximaSegunda : 0;
-  const agora = new Date(Date.now() + offsetDias * 24 * 60 * 60 * 1000);
+  // ancora o início do período em MEIA-NOITE do dia certo (evita perder eventos que já passaram
+  // no horário atual, tipo buscar às 19h e perder reserva das 13h do mesmo dia)
+  const hojeMeiaNoite = dataHoraSP(hojeAno, hojeMes, hojeDia, 0, 0);
+  const inicioBruto = new Date(hojeMeiaNoite.getTime() + offsetDias * 24 * 60 * 60 * 1000);
+  const inicioStr = inicioBruto.toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+  const [anoP, mesP, diaP] = inicioStr.split("-").map(Number);
+  const agora = dataHoraSP(anoP, mesP, diaP, 0, 0);
   const dias = semana ? 7 : 15;
   const limite = new Date(agora.getTime() + dias * 24 * 60 * 60 * 1000);
   const fimPeriodoParaRotulo = new Date(agora.getTime() + (dias - 1) * 24 * 60 * 60 * 1000);
@@ -1467,6 +1473,14 @@ client.on('message', async (msg) => {
         await consultarAgenda(argsTexto, chatId);
         return;
       }
+      // 🟢 HORÁRIOS VAGOS — igual ao !agenda, mas já mostra só os horários livres (sem precisar escrever "livre")
+      // Ex.: !vagos A | !vagos A semana | !vagos bela vista semana que vem | !vagos hoje
+      if (textoMensagem.startsWith('!vagos')) {
+        const argsTexto = msg.body.trim().slice(6).trim();
+        await sendMessage(chatId, '🔎 Calculando horários livres, um instante...');
+        await consultarAgenda((argsTexto + " livre").trim(), chatId);
+        return;
+      }
       // 🧪 ENSAIO: monta as confirmações "pré" e manda para quem pediu (nada vai pro cliente)
       if (textoMensagem === '!testar') {
         await rodarEnsaioConfirmacoes(false, chatId);
@@ -1526,7 +1540,8 @@ client.on('message', async (msg) => {
           "!buscar [nome] — busca reservas de um cliente\n" +
           "!testarnumero [telefone] — testa o envio real para um número específico\n" +
           "!confirmarpagamento [telefone] [valor] — marca reservas como pagas (para de cobrar)\n" +
-          "!agenda — mostra a agenda dos próximos 15 dias\n" +
+          "!agenda [estúdio/unidade] [semana/data] — mostra a agenda (ex.: !agenda A semana)\n" +
+          "!vagos [estúdio/unidade] [semana/data] — mostra só os horários livres (ex.: !vagos bela vista hoje)\n" +
           "!status — diz se o respondedor está ligado\n" +
           "!ativar / !desativar — liga/desliga o respondedor\n" +
           "!agendar — cria uma nova reserva (passo a passo)\n" +
