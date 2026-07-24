@@ -980,6 +980,138 @@ async function buscarTelefoneConhecido(nomeBuscado) {
   return null;
 }
 
+      // parseia um horário simples (não intervalo), ex: "14:00", "14h", "14"
+function parseHorarioSimples(tok) {
+  const m = (tok || "").trim().match(/^(\d{1,2})(?::(\d{2}))?h?$/i);
+  if (!m) return null;
+  const h = parseInt(m[1]), min = parseInt(m[2] || "0");
+  if (h > 23 || min > 59) return null;
+  return { h, min };
+}
+
+// lista eventos de um período, opcionalmente filtrado por estúdio
+async function listarAgendaFiltrada(calIds, estudioFiltro, timeMin, timeMax) {
+  let todos = [];
+  for (const calId of calIds) {
+    try {
+      const res = await calendar.events.list({
+        calendarId: calId, timeMin: timeMin.toISOString(), timeMax: timeMax.toISOString(),
+        singleEvents: true, orderBy: 'startTime',
+      });
+      for (const ev of (res.data.items || [])) {
+        if (estudioFiltro && extrairEstudio(ev) !== estudioFiltro) continue;
+        todos.push(ev);
+      }
+    } catch (e) { console.error(`Erro ao ler a agenda ${calId}:`, e.message); }
+  }
+  todos.sort((a, b) => new Date(a.start.dateTime || a.start.date) - new Date(b.start.dateTime || b.start.date));
+  return todos;
+}
+
+// comando !agenda flexível: aceita estúdio, "semana", data(s) DD/MM (separadas por vírgula) e horário
+// Ex.: "!agenda", "!agenda semana", "!agenda A semana", "!agenda 1 02/08,10/08 14:00"
+async function consultarAgenda(argsTexto, destino) {
+  // normaliza "bela vista" (duas palavras) para um único token antes de dividir
+  const argsNormalizado = argsTexto.replace(/bela\s+vista/gi, "belavista");
+  const tokens = argsNormalizado.trim().split(/\s+/).filter(Boolean);
+  const codigosEstudio = ["AB", "A", "B", "C", "D", "1", "2", "3"];
+  let estudioFiltro = null, unidadeFiltro = null, semana = false, datas = [], horario = null;
+  const hojeInfo = new Date();
+  const hojeLocal = new Date(hojeInfo.toLocaleString("en-US", { timeZone: "America/Sao_Paulo" }));
+
+  for (const tok of tokens) {
+    const tokNorm = normalizar(tok);
+    if (tokNorm === "semana") { semana = true; continue; }
+    if (tokNorm === "hoje") { datas.push({ dia: hojeLocal.getDate(), mes: hojeLocal.getMonth() + 1 }); continue; }
+    if (tokNorm === "aclimacao") { unidadeFiltro = "aclimacao"; continue; }
+    if (tokNorm === "belavista") { unidadeFiltro = "belavista"; continue; }
+    const tokUpper = tok.toUpperCase();
+    if (!estudioFiltro && codigosEstudio.includes(tokUpper)) { estudioFiltro = tokUpper; continue; }
+    if (/\d{1,2}\/\d{1,2}/.test(tok)) {
+      for (const p of tok.split(",")) { const v = validarData(p); if (v) datas.push(v); }
+      continue;
+    }
+    const vh = parseHorarioSimples(tok);
+    if (vh) { horario = vh; continue; }
+  }
+
+  const ag = estudioFiltro ? agendaDoEstudio(estudioFiltro) : null;
+  let calIds;
+  if (ag) calIds = [ag.calId];
+  else if (unidadeFiltro === "aclimacao") calIds = [CALENDAR_IDS[0]];
+  else if (unidadeFiltro === "belavista") calIds = [CALENDAR_IDS[1]];
+  else calIds = CALENDAR_IDS.slice(0, 2);
+  const ano = new Date().getFullYear();
+
+  // MODO 1: data(s) + horário + estúdio -> checa livre/ocupado exato
+  if (datas.length > 0 && horario && estudioFiltro) {
+    for (const d of datas) {
+      const inicio = new Date(ano, d.mes - 1, d.dia, horario.h, horario.min);
+      const fim = new Date(inicio.getTime() + 60000);
+      const conflito = await horarioOcupado(ag.calId, estudioFiltro, inicio, fim);
+      const dataFmt = inicio.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+      const horaFmt = `${String(horario.h).padStart(2, "0")}:${String(horario.min).padStart(2, "0")}`;
+      if (conflito) {
+        const ci = new Date(conflito.start.dateTime || conflito.start.date);
+        const cf = new Date(conflito.end.dateTime || conflito.end.date);
+        const hi = ci.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
+        const hf = cf.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
+        await sendMessage(destino, `❌ Estúdio ${estudioFiltro} está OCUPADO às ${horaFmt} do dia ${dataFmt}.\n(Reserva: "${conflito.summary}", das ${hi} às ${hf})`);
+      } else {
+        await sendMessage(destino, `✅ Estúdio ${estudioFiltro} está LIVRE às ${horaFmt} do dia ${dataFmt}.`);
+      }
+    }
+    return;
+  }
+
+  // rótulo do filtro (estúdio específico, ou unidade inteira, ou nada)
+  const nomeUnidade = { aclimacao: "Aclimação", belavista: "Bela Vista" };
+  const rotuloFiltro = estudioFiltro ? ` — Estúdio ${estudioFiltro}` : (unidadeFiltro ? ` — ${nomeUnidade[unidadeFiltro]}` : "");
+
+  // MODO 2: data(s) sem horário -> lista o dia inteiro
+  if (datas.length > 0) {
+    for (const d of datas) {
+      const inicio = new Date(ano, d.mes - 1, d.dia, 0, 0);
+      const fim = new Date(ano, d.mes - 1, d.dia, 23, 59);
+      const eventos = await listarAgendaFiltrada(calIds, estudioFiltro, inicio, fim);
+      const dataFmt = inicio.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo", weekday: 'long', day: '2-digit', month: '2-digit' });
+      if (eventos.length === 0) {
+        await sendMessage(destino, `📅 ${dataFmt}${rotuloFiltro}: livre o dia todo.`);
+      } else {
+        const linhas = eventos.map(ev => {
+          const ei = new Date(ev.start.dateTime || ev.start.date);
+          const ef = new Date(ev.end.dateTime || ev.end.date);
+          const hi = ei.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
+          const hf = ef.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
+          return `- ${hi} às ${hf} (${ev.summary})`;
+        }).join("\n");
+        await sendMessage(destino, `📅 ${dataFmt}${rotuloFiltro}:\n${linhas}`);
+      }
+    }
+    return;
+  }
+
+  // MODO 3: período (semana ou padrão 15 dias), com ou sem estúdio/unidade
+  const agora = new Date();
+  const dias = semana ? 7 : 15;
+  const limite = new Date(agora.getTime() + dias * 24 * 60 * 60 * 1000);
+  const eventos = await listarAgendaFiltrada(calIds, estudioFiltro, agora, limite);
+  const rotulo = `próximos ${dias} dias${rotuloFiltro}`;
+  if (eventos.length === 0) {
+    await sendMessage(destino, `📅 AGENDA (${rotulo}): livre, nenhuma reserva encontrada.`);
+    return;
+  }
+  const linhas = eventos.map(ev => {
+    const ei = new Date(ev.start.dateTime || ev.start.date);
+    const ef = new Date(ev.end.dateTime || ev.end.date);
+    const d = ei.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+    const hi = ei.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
+    const hf = ef.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
+    return `- ${d} das ${hi} às ${hf} (${ev.summary})`;
+  }).join("\n");
+  await sendMessage(destino, `📅 AGENDA (${rotulo}):\n\n${linhas}`);
+}
+
 client.on('message', async (msg) => {
   try {
     const chatId = msg.from;
@@ -1208,11 +1340,12 @@ client.on('message', async (msg) => {
         await sendMessage(chatId, `🤖 O robô está atualmente: ${botAtivo ? "LIGADO ✅" : "DESLIGADO ❌"}`);
         return;
       }
-      // 🔎 TESTE: mostra o que o robô está lendo das agendas (não liga o respondedor)
-      if (textoMensagem === '!agenda') {
-        await sendMessage(chatId, "🔎 Lendo as agendas, um instante...");
-        const lista = await getAgendaOcupada();
-        await sendMessage(chatId, `📅 AGENDA (próximos 15 dias):\n\n${lista}`);
+      // 🔎 CONSULTA DE AGENDA — aceita filtros: estúdio, "semana", data(s) DD/MM, horário
+      // Ex.: !agenda | !agenda semana | !agenda A semana | !agenda 1 02/08,10/08 14:00
+      if (textoMensagem.startsWith('!agenda')) {
+        const argsTexto = msg.body.trim().slice(7).trim();
+        await sendMessage(chatId, '🔎 Consultando a agenda, um instante...');
+        await consultarAgenda(argsTexto, chatId);
         return;
       }
       // 🧪 ENSAIO: monta as confirmações "pré" e manda para quem pediu (nada vai pro cliente)
