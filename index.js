@@ -1010,6 +1010,34 @@ async function listarAgendaFiltrada(calIds, estudioFiltro, timeMin, timeMax) {
 
 // comando !agenda flexível: aceita estúdio, "semana", data(s) DD/MM (separadas por vírgula) e horário
 // Ex.: "!agenda", "!agenda semana", "!agenda A semana", "!agenda 1 02/08,10/08 14:00"
+// constrói uma Date exatamente no fuso de São Paulo (evita o bug de "meia-noite UTC" virar dia anterior)
+function dataHoraSP(ano, mes, dia, hora = 0, min = 0) {
+  const p = (n) => String(n).padStart(2, "0");
+  return new Date(`${ano}-${p(mes)}-${p(dia)}T${p(hora)}:${p(min)}:00-03:00`);
+}
+
+// calcula os intervalos LIVRES (>= duração mínima) de um estúdio num dia, dentro do horário de operação
+function calcularHorariosLivres(eventosDoEstudio, ano, mes, dia, horaOperInicio = 7, horaOperFim = 23, minHoras = 2) {
+  const inicioOp = dataHoraSP(ano, mes, dia, horaOperInicio, 0);
+  const fimOp = dataHoraSP(ano, mes, dia, horaOperFim, 0);
+  const ocupados = eventosDoEstudio
+    .map(ev => ({ ini: new Date(ev.start.dateTime || ev.start.date), fim: new Date(ev.end.dateTime || ev.end.date) }))
+    .filter(o => o.fim > inicioOp && o.ini < fimOp)
+    .sort((a, b) => a.ini - b.ini);
+
+  const livres = [];
+  let cursor = inicioOp;
+  for (const o of ocupados) {
+    if (o.ini > cursor) {
+      const gap = o.ini - cursor;
+      if (gap >= minHoras * 3600000) livres.push({ ini: cursor, fim: o.ini });
+    }
+    if (o.fim > cursor) cursor = o.fim;
+  }
+  if (fimOp - cursor >= minHoras * 3600000) livres.push({ ini: cursor, fim: fimOp });
+  return livres;
+}
+
 async function consultarAgenda(argsTexto, destino) {
   // normaliza "bela vista" (duas palavras) para um único token antes de dividir
   const argsNormalizado = argsTexto.replace(/bela\s+vista/gi, "belavista");
@@ -1017,12 +1045,13 @@ async function consultarAgenda(argsTexto, destino) {
   const codigosEstudio = ["AB", "A", "B", "C", "D", "1", "2", "3"];
   let estudioFiltro = null, unidadeFiltro = null, semana = false, datas = [], horario = null;
   const hojeInfo = new Date();
-  const hojeLocal = new Date(hojeInfo.toLocaleString("en-US", { timeZone: "America/Sao_Paulo" }));
+  const hojeStr = hojeInfo.toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" }); // "YYYY-MM-DD", sem ambiguidade
+  const [hojeAno, hojeMes, hojeDia] = hojeStr.split("-").map(Number);
 
   for (const tok of tokens) {
     const tokNorm = normalizar(tok);
     if (tokNorm === "semana") { semana = true; continue; }
-    if (tokNorm === "hoje") { datas.push({ dia: hojeLocal.getDate(), mes: hojeLocal.getMonth() + 1 }); continue; }
+    if (tokNorm === "hoje") { datas.push({ dia: hojeDia, mes: hojeMes }); continue; }
     if (tokNorm === "aclimacao") { unidadeFiltro = "aclimacao"; continue; }
     if (tokNorm === "belavista") { unidadeFiltro = "belavista"; continue; }
     const tokUpper = tok.toUpperCase();
@@ -1041,12 +1070,12 @@ async function consultarAgenda(argsTexto, destino) {
   else if (unidadeFiltro === "aclimacao") calIds = [CALENDAR_IDS[0]];
   else if (unidadeFiltro === "belavista") calIds = [CALENDAR_IDS[1]];
   else calIds = CALENDAR_IDS.slice(0, 2);
-  const ano = new Date().getFullYear();
+  const ano = hojeAno;
 
   // MODO 1: data(s) + horário + estúdio -> checa livre/ocupado exato
   if (datas.length > 0 && horario && estudioFiltro) {
     for (const d of datas) {
-      const inicio = new Date(ano, d.mes - 1, d.dia, horario.h, horario.min);
+      const inicio = dataHoraSP(ano, d.mes, d.dia, horario.h, horario.min);
       const fim = new Date(inicio.getTime() + 60000);
       const conflito = await horarioOcupado(ag.calId, estudioFiltro, inicio, fim);
       const dataFmt = inicio.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
@@ -1068,25 +1097,54 @@ async function consultarAgenda(argsTexto, destino) {
   const nomeUnidade = { aclimacao: "Aclimação", belavista: "Bela Vista" };
   const rotuloFiltro = estudioFiltro ? ` — Estúdio ${estudioFiltro}` : (unidadeFiltro ? ` — ${nomeUnidade[unidadeFiltro]}` : "");
 
-  // MODO 2: data(s) sem horário -> lista o dia inteiro
+  // MODO 2: data(s) sem horário -> lista o dia inteiro + horários livres (mín. 2h) por estúdio
   if (datas.length > 0) {
+    // define quais estúdios entram no cálculo de "livres" (AB fica de fora: é composto de A+B, cálculo à parte)
+    let estudiosParaLivres;
+    if (estudioFiltro) estudiosParaLivres = estudioFiltro === "AB" ? [] : [estudioFiltro];
+    else if (unidadeFiltro === "aclimacao") estudiosParaLivres = ["A", "B", "C", "D"];
+    else if (unidadeFiltro === "belavista") estudiosParaLivres = ["1", "2", "3"];
+    else estudiosParaLivres = ["A", "B", "C", "D", "1", "2", "3"];
+
     for (const d of datas) {
-      const inicio = new Date(ano, d.mes - 1, d.dia, 0, 0);
-      const fim = new Date(ano, d.mes - 1, d.dia, 23, 59);
+      const inicio = dataHoraSP(ano, d.mes, d.dia, 0, 0);
+      const fim = dataHoraSP(ano, d.mes, d.dia, 23, 59);
       const eventos = await listarAgendaFiltrada(calIds, estudioFiltro, inicio, fim);
       const dataFmt = inicio.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo", weekday: 'long', day: '2-digit', month: '2-digit' });
+
+      let msg = `📅 ${dataFmt}${rotuloFiltro}:\n`;
       if (eventos.length === 0) {
-        await sendMessage(destino, `📅 ${dataFmt}${rotuloFiltro}: livre o dia todo.`);
+        msg += "Nenhuma reserva marcada.\n";
       } else {
-        const linhas = eventos.map(ev => {
+        msg += eventos.map(ev => {
           const ei = new Date(ev.start.dateTime || ev.start.date);
           const ef = new Date(ev.end.dateTime || ev.end.date);
           const hi = ei.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
           const hf = ef.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
           return `- ${hi} às ${hf} (${ev.summary})`;
-        }).join("\n");
-        await sendMessage(destino, `📅 ${dataFmt}${rotuloFiltro}:\n${linhas}`);
+        }).join("\n") + "\n";
       }
+
+      if (estudiosParaLivres.length > 0) {
+        msg += "\n🟢 *Horários livres (mín. 2h, 07h-23h):*\n";
+        let algumLivre = false;
+        for (const est of estudiosParaLivres) {
+          const eventosDoEstudio = eventos.filter(ev => extrairEstudio(ev) === est);
+          const livres = calcularHorariosLivres(eventosDoEstudio, ano, d.mes, d.dia);
+          if (livres.length > 0) {
+            algumLivre = true;
+            const linhasLivres = livres.map(l => {
+              const hi = l.ini.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
+              const hf = l.fim.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
+              return `${hi}-${hf}`;
+            }).join(", ");
+            msg += `Estúdio ${est}: ${linhasLivres}\n`;
+          }
+        }
+        if (!algumLivre) msg += "(nenhum horário livre de 2h ou mais)\n";
+      }
+
+      await sendMessage(destino, msg.trim());
     }
     return;
   }
