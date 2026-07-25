@@ -802,7 +802,16 @@ function montarDatas(dados) {
   return { inicio, fim };
 }
 
+// retorna quais estúdios ocupam fisicamente o mesmo espaço (AB = A+B combinados)
+function estudiosConflitantes(estudio) {
+  if (estudio === "A") return ["A", "AB"];
+  if (estudio === "B") return ["B", "AB"];
+  if (estudio === "AB") return ["A", "B", "AB"];
+  return [estudio]; // C, D, 1, 2, 3 não têm sobreposição com outros
+}
+
 // checa se o estúdio já está ocupado no horário (nas agendas de cobrança)
+// considera A/B/AB como o mesmo espaço físico: reservar AB bloqueia A e B, e vice-versa
 async function horarioOcupado(calId, estudio, inicio, fim) {
   try {
     const res = await calendar.events.list({
@@ -812,8 +821,9 @@ async function horarioOcupado(calId, estudio, inicio, fim) {
       singleEvents: true,
       orderBy: "startTime",
     });
+    const conflitantes = estudiosConflitantes(estudio);
     for (const ev of (res.data.items || [])) {
-      if (extrairEstudio(ev) === estudio) {
+      if (conflitantes.includes(extrairEstudio(ev))) {
         const ei = new Date(ev.start.dateTime || ev.start.date);
         const ef = new Date(ev.end.dateTime || ev.end.date);
         // há sobreposição?
@@ -1040,10 +1050,10 @@ function calcularHorariosLivres(eventosDoEstudio, ano, mes, dia, horaOperInicio 
 
 // decide quais estúdios entram no cálculo de horários livres (AB fica de fora: é composto de A+B)
 function estudiosParaAnaliseLivre(estudioFiltro, unidadeFiltro) {
-  if (estudioFiltro) return estudioFiltro === "AB" ? [] : [estudioFiltro];
-  if (unidadeFiltro === "aclimacao") return ["A", "B", "C", "D"];
+  if (estudioFiltro) return [estudioFiltro];
+  if (unidadeFiltro === "aclimacao") return ["A", "B", "C", "D", "AB"];
   if (unidadeFiltro === "belavista") return ["1", "2", "3"];
-  return ["A", "B", "C", "D", "1", "2", "3"];
+  return ["A", "B", "C", "D", "AB", "1", "2", "3"];
 }
 
 async function consultarAgenda(argsTexto, destino) {
@@ -1118,6 +1128,8 @@ async function consultarAgenda(argsTexto, destino) {
       const inicio = dataHoraSP(ano, d.mes, d.dia, 0, 0);
       const fim = dataHoraSP(ano, d.mes, d.dia, 23, 59);
       const eventos = await listarAgendaFiltrada(calIds, estudioFiltro, inicio, fim);
+      // busca ampla (todos os estúdios), usada só para o cálculo de conflito A/B/AB nos horários livres
+      const eventosParaLivres = estudioFiltro ? await listarAgendaFiltrada(calIds, null, inicio, fim) : eventos;
       const dataFmt = inicio.toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo", weekday: 'long', day: '2-digit', month: '2-digit' });
 
       let msg = `📅 ${dataFmt}${rotuloFiltro}:\n`;
@@ -1139,7 +1151,8 @@ async function consultarAgenda(argsTexto, destino) {
         msg += "\n🟢 *Horários livres (mín. 2h, 07h-23h):*\n";
         let algumLivre = false;
         for (const est of estudiosParaLivres) {
-          const eventosDoEstudio = eventos.filter(ev => extrairEstudio(ev) === est);
+          const conflitantes = estudiosConflitantes(est);
+          const eventosDoEstudio = eventosParaLivres.filter(ev => conflitantes.includes(extrairEstudio(ev)));
           const livres = calcularHorariosLivres(eventosDoEstudio, ano, d.mes, d.dia);
           if (livres.length > 0) {
             algumLivre = true;
@@ -1147,7 +1160,7 @@ async function consultarAgenda(argsTexto, destino) {
               const hi = l.ini.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
               const hf = l.fim.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
               return `${hi}-${hf}`;
-            }).join(", ");
+            }).join(" ou ");
             msg += `Estúdio ${est}: ${linhasLivres}\n`;
           }
         }
@@ -1186,11 +1199,7 @@ async function consultarAgenda(argsTexto, destino) {
   if (apenasLivre) {
     // calcula horários livres dia a dia, para os estúdios em escopo
     const estudiosParaLivres = estudiosParaAnaliseLivre(estudioFiltro, unidadeFiltro);
-    if (estudiosParaLivres.length === 0) {
-      await sendMessage(destino, "⚠️ Não calculo horários livres para o Estúdio AB (é a junção de A+B). Consulte A e B separadamente.");
-      return;
-    }
-    const eventosPeriodo = await listarAgendaFiltrada(calIds, estudioFiltro, agora, limite);
+    const eventosPeriodo = await listarAgendaFiltrada(calIds, null, agora, limite);
     let msg = `🟢 HORÁRIOS LIVRES (${rotulo}, mín. 2h, 07h-23h):\n`;
     for (let i = 0; i < dias; i++) {
       const diaRef = new Date(agora.getTime() + i * 24 * 60 * 60 * 1000);
@@ -1200,8 +1209,9 @@ async function consultarAgenda(argsTexto, destino) {
 
       const linhasDia = [];
       for (const est of estudiosParaLivres) {
+        const conflitantes = estudiosConflitantes(est);
         const eventosDoDiaEstudio = eventosPeriodo.filter(ev => {
-          if (extrairEstudio(ev) !== est) return false;
+          if (!conflitantes.includes(extrairEstudio(ev))) return false;
           const evDataStr = new Date(ev.start.dateTime || ev.start.date).toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
           return evDataStr === diaStr;
         });
@@ -1211,7 +1221,7 @@ async function consultarAgenda(argsTexto, destino) {
             const hi = l.ini.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
             const hf = l.fim.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
             return `${hi}-${hf}`;
-          }).join(", ");
+          }).join(" ou ");
           linhasDia.push(`Est.${est}: ${faixas}`);
         }
       }
