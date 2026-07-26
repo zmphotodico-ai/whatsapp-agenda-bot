@@ -56,6 +56,22 @@ try {
 } catch (error) { console.error("Erro Calendar:", error); }
 
 // =============================
+// GOOGLE CONTATOS (People API) — busca telefone pelo nome nos contatos do zmphoto@zmphoto.com.br
+// =============================
+let peopleClient;
+try {
+  const googleContatosConfig = JSON.parse(process.env.GOOGLE_CONTATOS_CONFIG);
+  const privateKeyContatos = googleContatosConfig.private_key.replace(/\\n/g, "\n");
+  const authContatos = new google.auth.JWT({
+    email: googleContatosConfig.client_email,
+    key: privateKeyContatos,
+    scopes: ["https://www.googleapis.com/auth/contacts.readonly"],
+    subject: "zmphoto@zmphoto.com.br", // delegação em todo o domínio: age como esse usuário
+  });
+  peopleClient = google.people({ version: "v1", auth: authContatos });
+} catch (error) { console.error("Erro People API (contatos):", error); }
+
+// =============================
 // CONEXÃO WHATSAPP (ANTI-QUEDA OPTIMIZED)
 // =============================
 const client = new Client({
@@ -402,6 +418,41 @@ function montarMensagemAgrupada(eventos) {
 // testa o envio de verdade para UM telefone específico (útil para depurar sem mexer nos outros)
 // confirma pagamento de todas as reservas "pré" de um telefone: marca [pago] na descrição
 // (não apaga nada; a partir daí o robô para de cobrar essas reservas)
+// remove as marcações [cobrado Nx] de reservas de clientes REAIS (não mexe nos números de teste)
+// executar=false só mostra quantas seriam afetadas; executar=true faz de verdade
+async function resetarAvisosClientesReais(destino, executar = false) {
+  const achados = await coletarEventosPre(360);
+  const paraResetar = [];
+  for (const { ev, calId } of achados) {
+    const tel = extrairTelefone((ev.summary || "") + " " + (ev.description || ""));
+    if (tel && ehNumeroDeTeste(tel)) continue; // não mexe nos números de teste
+    if (!/\[cobrado\s+\d+x/i.test(ev.description || "")) continue; // não tem marca nenhuma
+    paraResetar.push({ ev, calId });
+  }
+
+  if (paraResetar.length === 0) {
+    await sendMessage(destino, "✅ Nenhuma reserva de cliente real está com marcação de aviso. Nada a resetar.");
+    return;
+  }
+
+  if (!executar) {
+    const linhas = paraResetar.slice(0, 15).map(({ ev }) => `📌 ${ev.summary || "(sem título)"}`).join("\n");
+    const extra = paraResetar.length > 15 ? `\n... e mais ${paraResetar.length - 15}` : "";
+    await sendMessage(destino, `🔍 ${paraResetar.length} reserva(s) de clientes reais têm marcação de aviso e seriam resetadas:\n${linhas}${extra}\n\nPara executar de verdade, mande: !resetaravisos confirmar`);
+    return;
+  }
+
+  let resetados = 0;
+  for (const { ev, calId } of paraResetar) {
+    try {
+      const novaDesc = (ev.description || "").replace(/\n?\[cobrado\s+\d+x[^\]]*\]/gi, "").trim();
+      await calendar.events.patch({ calendarId: calId, eventId: ev.id, requestBody: { description: novaDesc } });
+      resetados++;
+    } catch (e) { console.error("Erro ao resetar aviso do evento", ev.id, e.message); }
+  }
+  await sendMessage(destino, `✅ Reset concluído! ${resetados} reserva(s) de clientes reais voltaram a "zero avisos". Todos começam do zero no próximo ciclo.`);
+}
+
 async function confirmarPagamento(telBusca, valor, destino = ADMIN_CHAT_ID) {
   const alvo = telBusca.replace(/\D/g, "");
   const variantesAlvo = variantesTelefone(alvo);
@@ -990,6 +1041,64 @@ async function buscarTelefoneConhecido(nomeBuscado) {
   return null;
 }
 
+// segunda tentativa: busca nos CONTATOS SALVOS no celular do robô (útil pra cliente novo, indicação de amigo, etc.)
+async function buscarContatoWhatsApp(nomeBuscado) {
+  const alvo = normalizar(nomeBuscado);
+  if (!alvo) return null;
+  try {
+    const contatos = await client.getContacts();
+    for (const c of contatos) {
+      const nomeContato = c.name || c.pushname || "";
+      if (!nomeContato) continue;
+      const nomeNorm = normalizar(nomeContato);
+      if (nomeNorm === alvo || nomeNorm.includes(alvo) || alvo.includes(nomeNorm)) {
+        const numero = c.number || (c.id && c.id.user);
+        if (numero) return { nome: nomeContato, telefone: numero, origem: "contatos do celular" };
+      }
+    }
+  } catch (e) {
+    console.error("Erro ao buscar contatos do WhatsApp:", e.message);
+  }
+  return null;
+}
+
+// terceira tentativa: busca nos CONTATOS DO GOOGLE (zmphoto@zmphoto.com.br, ~7.180 contatos, paginado)
+async function buscarContatoGoogle(nomeBuscado) {
+  const alvo = normalizar(nomeBuscado);
+  if (!alvo || !peopleClient) return null;
+  try {
+    let pageToken;
+    do {
+      const res = await peopleClient.people.connections.list({
+        resourceName: "people/me",
+        pageSize: 1000,
+        personFields: "names,phoneNumbers",
+        pageToken,
+      });
+      for (const pessoa of (res.data.connections || [])) {
+        const telefones = pessoa.phoneNumbers || [];
+        if (telefones.length === 0) continue;
+        for (const n of (pessoa.names || [])) {
+          const nomeContato = n.displayName || "";
+          if (!nomeContato) continue;
+          const nomeNorm = normalizar(nomeContato);
+          if (nomeNorm === alvo || nomeNorm.includes(alvo) || alvo.includes(nomeNorm)) {
+            const digitos = (telefones[0].value || "").replace(/\D/g, "");
+            if (digitos) {
+              const tel = digitos.length <= 11 ? "55" + digitos : digitos;
+              return { nome: nomeContato, telefone: tel, origem: "contatos do Google" };
+            }
+          }
+        }
+      }
+      pageToken = res.data.nextPageToken;
+    } while (pageToken);
+  } catch (e) {
+    console.error("Erro ao buscar contato no Google:", e.message);
+  }
+  return null;
+}
+
       // parseia um horário simples (não intervalo), ex: "14:00", "14h", "14"
 function parseHorarioSimples(tok) {
   const m = (tok || "").trim().match(/^(\d{1,2})(?::(\d{2}))?h?$/i);
@@ -1054,6 +1163,45 @@ function estudiosParaAnaliseLivre(estudioFiltro, unidadeFiltro) {
   if (unidadeFiltro === "aclimacao") return ["A", "B", "C", "D", "AB"];
   if (unidadeFiltro === "belavista") return ["1", "2", "3"];
   return ["A", "B", "C", "D", "AB", "1", "2", "3"];
+}
+
+// usa o Gemini para traduzir uma frase livre para o formato estruturado que consultarAgenda entende
+// (só usado em consultas de leitura — !agenda/!vagos — nunca em ações que gravam algo)
+async function normalizarComandoAgenda(textoLivre) {
+  if (!textoLivre || !textoLivre.trim()) return textoLivre;
+  const url = `https://generativelanguage.googleapis.com/v1/models/gemini-2.5-flash:generateContent?key=${GEMINI_KEY}`;
+  const prompt = `Converta o pedido abaixo (em português, sobre agenda de estúdio fotográfico) num comando curto, usando só estas peças possíveis:
+
+- Estúdio específico: A, B, C, D, AB (unidade Aclimação) ou 1, 2, 3 (unidade Bela Vista)
+- Unidade inteira (sem estúdio específico): "aclimacao" ou "belavista"
+- "livre" — se o pedido for sobre horários vagos/disponíveis/livres
+- "hoje", "semana" (esta semana) ou "semana que vem" (próxima semana)
+- Data(s) no formato DD/MM (várias datas separadas por vírgula, sem espaço)
+- Horário no formato HH:MM
+
+Responda APENAS com o comando resultante em uma linha, sem explicação, sem aspas. Combine as peças que fizerem sentido, nesta ordem: [estúdio/unidade] [livre] [semana/data] [horário].
+
+Exemplos:
+"quero saber os horários vagos do estúdio A essa semana" -> A livre semana
+"o estúdio 1 da bela vista está livre dia 2 de agosto às 14h?" -> 1 belavista livre 02/08 14:00
+"como está a bela vista hoje" -> belavista hoje
+"livre semana que vem no D" -> D livre semana que vem
+
+PEDIDO: "${textoLivre}"
+COMANDO:`;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+    });
+    const data = await res.json();
+    const texto = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+    return texto || textoLivre;
+  } catch (e) {
+    console.error("Erro ao normalizar comando via Gemini:", e.message);
+    return textoLivre; // se a IA falhar, usa o texto original (o parser tenta mesmo assim)
+  }
 }
 
 async function consultarAgenda(argsTexto, destino) {
@@ -1336,12 +1484,18 @@ client.on('message', async (msg) => {
           if (!textoOriginal || textoOriginal.length < 2) { await sendMessage(chatId, "⚠️ Escreva o nome do cliente:"); return; }
           d.nome = textoOriginal;
 
-          // tenta achar telefone conhecido desse cliente nas agendas
-          const conhecido = await buscarTelefoneConhecido(textoOriginal);
+          // 1ª tentativa: telefone conhecido de reservas anteriores na agenda
+          let conhecido = await buscarTelefoneConhecido(textoOriginal);
+          // 2ª tentativa: contatos salvos no celular do robô (bom para cliente novo, indicação de amigo, etc.)
+          if (!conhecido) conhecido = await buscarContatoWhatsApp(textoOriginal);
+          // 3ª tentativa: contatos do Google (zmphoto@zmphoto.com.br)
+          if (!conhecido) conhecido = await buscarContatoGoogle(textoOriginal);
+
           if (conhecido) {
             d._telefoneSugerido = conhecido.telefone;
             conversa.passo = 'confirmarTelefoneConhecido';
-            await sendMessage(chatId, `📱 Já tenho o telefone *${conhecido.telefone}* de "${conhecido.nome}" em outra reserva.\nÉ esse mesmo? Responda *SIM* ou digite o telefone correto.`);
+            const origemTxt = conhecido.origem ? ` (${conhecido.origem})` : " em outra reserva";
+            await sendMessage(chatId, `📱 Já tenho o telefone *${conhecido.telefone}* de "${conhecido.nome}"${origemTxt}.\nÉ esse mesmo? Responda *SIM* ou digite o telefone correto.`);
             return;
           }
 
@@ -1475,19 +1629,21 @@ client.on('message', async (msg) => {
         await sendMessage(chatId, `🤖 O robô está atualmente: ${botAtivo ? "LIGADO ✅" : "DESLIGADO ❌"}`);
         return;
       }
-      // 🔎 CONSULTA DE AGENDA — aceita filtros: estúdio, "semana", data(s) DD/MM, horário
-      // Ex.: !agenda | !agenda semana | !agenda A semana | !agenda 1 02/08,10/08 14:00
+      // 🔎 CONSULTA DE AGENDA — aceita filtros exatos OU frases livres (traduzidas pelo Gemini)
+      // Ex.: !agenda A semana | !agenda quero saber como está o estúdio A essa semana
       if (textoMensagem.startsWith('!agenda')) {
-        const argsTexto = msg.body.trim().slice(7).trim();
+        let argsTexto = msg.body.trim().slice(7).trim();
         await sendMessage(chatId, '🔎 Consultando a agenda, um instante...');
+        if (argsTexto) argsTexto = await normalizarComandoAgenda(argsTexto);
         await consultarAgenda(argsTexto, chatId);
         return;
       }
-      // 🟢 HORÁRIOS VAGOS — igual ao !agenda, mas já mostra só os horários livres (sem precisar escrever "livre")
-      // Ex.: !vagos A | !vagos A semana | !vagos bela vista semana que vem | !vagos hoje
+      // 🟢 HORÁRIOS VAGOS — igual ao !agenda, mas já mostra só os horários livres. Aceita frase livre também.
+      // Ex.: !vagos A semana | !vagos quero saber os horários livres do estúdio 1 dia 2 e 10 de agosto às 14h
       if (textoMensagem.startsWith('!vagos')) {
-        const argsTexto = msg.body.trim().slice(6).trim();
+        let argsTexto = msg.body.trim().slice(6).trim();
         await sendMessage(chatId, '🔎 Calculando horários livres, um instante...');
+        if (argsTexto) argsTexto = await normalizarComandoAgenda(argsTexto);
         await consultarAgenda((argsTexto + " livre").trim(), chatId);
         return;
       }
@@ -1540,6 +1696,13 @@ client.on('message', async (msg) => {
         }
         return;
       }
+      // 🔄 reseta as marcações [cobrado Nx] de clientes reais (necessário antes de ligar o envio real)
+      // !resetaravisos mostra a prévia; !resetaravisos confirmar executa de verdade
+      if (textoMensagem.startsWith('!resetaravisos')) {
+        const confirmar = textoMensagem.includes('confirmar');
+        await resetarAvisosClientesReais(chatId, confirmar);
+        return;
+      }
       // ❓ lista os comandos disponíveis
       if (textoMensagem === '!ajuda') {
         await sendMessage(chatId,
@@ -1550,6 +1713,7 @@ client.on('message', async (msg) => {
           "!buscar [nome] — busca reservas de um cliente\n" +
           "!testarnumero [telefone] — testa o envio real para um número específico\n" +
           "!confirmarpagamento [telefone] [valor] — marca reservas como pagas (para de cobrar)\n" +
+          "!resetaravisos — mostra quantas reservas de clientes reais seriam resetadas (!resetaravisos confirmar executa)\n" +
           "!agenda [estúdio/unidade] [semana/data] — mostra a agenda (ex.: !agenda A semana)\n" +
           "!vagos [estúdio/unidade] [semana/data] — mostra só os horários livres (ex.: !vagos bela vista hoje)\n" +
           "!status — diz se o respondedor está ligado\n" +
