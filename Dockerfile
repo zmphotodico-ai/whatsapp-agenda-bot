@@ -34,4 +34,4 @@ RUN npm install
 COPY . .
 
 # Liga o robô
-CMD ["node", "index.js"]
+CMD ["node", "amigo-secreto.js"]
