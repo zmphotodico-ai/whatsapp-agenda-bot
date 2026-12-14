@@ -18,13 +18,13 @@ try {jobs=JSON.parse(readFileSync(file,'utf8'))} catch(e){if(e.code!=='ENOENT')t
 function persist(){const temp=file+'.tmp';writeFileSync(temp,JSON.stringify(jobs),{mode:0o600});renameSync(temp,file)}
 for(const job of Object.values(jobs))for(const p of job.people)if(p.status==='enviando')p.status='incerto';
 persist();
-const client=new Client({authStrategy:new LocalAuth({dataPath:dataDir}),puppeteer:{headless:true,args:['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage','--disable-gpu']}});
+const client=new Client({authStrategy:new LocalAuth({dataPath:join(dataDir,'amigo-session')}),puppeteer:{headless:true,executablePath:process.env.PUPPETEER_EXECUTABLE_PATH||undefined,args:['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage','--disable-gpu','--no-zygote','--single-process']}});
 let qr=null,actual='',ready=false;
 client.on('qr',value=>{qr=value;ready=false;actual=''});
 client.on('ready',()=>{actual=String(client.info?.wid?.user||'').replace(/\D/g,'');ready=actual===expected;qr=null;console.log(ready?'Amigo secreto: remetente autorizado conectado.':'Amigo secreto: remetente diferente do autorizado; envio bloqueado.')});
 client.on('disconnected',()=>{ready=false;actual='';qr=null});
 client.on('auth_failure',()=>{ready=false;actual='';qr=null});
-client.initialize().catch(()=>console.error('Falha ao iniciar WhatsApp.'));
+client.initialize().catch(e=>console.error('Falha ao iniciar WhatsApp:',String(e?.message||e).slice(0,600)));
 function equal(a,b){const x=Buffer.from(a),y=Buffer.from(b);return x.length===y.length&&timingSafeEqual(x,y)}
 function authorized(key){return(req,res,next)=>{if(!equal(req.get('authorization')||'','Bearer '+key))return res.status(401).json({error:'Código de acesso incorreto.'});next()}}
 app.use((req,res,next)=>{res.set('Cache-Control','no-store');res.set('Referrer-Policy','no-referrer');res.set('X-Content-Type-Options','nosniff');if(req.get('origin')===origin){res.set('Access-Control-Allow-Origin',origin);res.set('Vary','Origin');res.set('Access-Control-Allow-Headers','Authorization, Content-Type');res.set('Access-Control-Allow-Methods','GET, POST, OPTIONS')}if(req.method==='OPTIONS')return res.sendStatus(204);next()});
