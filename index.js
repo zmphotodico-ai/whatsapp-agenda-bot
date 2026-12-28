@@ -1,3 +1,4 @@
+import { consultarAlertas } from "./alertas-agenda.js";
 import express from "express";
 import fetch from "node-fetch";
 import { google } from "googleapis";
@@ -863,6 +864,16 @@ function estudiosConflitantes(estudio) {
 
 // checa se o estúdio já está ocupado no horário (nas agendas de cobrança)
 // considera A/B/AB como o mesmo espaço físico: reservar AB bloqueia A e B, e vice-versa
+// Alerta interno, independente das regras de ocupação existentes.
+async function avisosInteresse(pedido) {
+  try {
+    return await consultarAlertas(calendar, CALENDAR_IDS, pedido, {extrairNome, extrairTelefone, extrairEstudio, estudiosConflitantes});
+  } catch (e) {
+    console.error("Erro ao consultar alertas da agenda:", e.message);
+    return ["⚠️ Não consegui conferir alertas de extensão e duplicidade. Confira manualmente."];
+  }
+}
+
 async function horarioOcupado(calId, estudio, inicio, fim) {
   try {
     const res = await calendar.events.list({
@@ -966,6 +977,8 @@ async function enviarResumoAgendamento(chatId, conversa) {
     const hi = inicio.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
     const hf = fim.toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: '2-digit', minute: '2-digit' });
     linhas += `\n📅 ${dataFmt} · ${hi} às ${hf} · Estúdio ${r.estudio} (${r.unidade})`;
+    const alertas = await avisosInteresse({ ...r, inicio, fim, nome: d.nome, telefone: d.telefone });
+    if (alertas.length) linhas += "\n" + alertas.join("\n");
   }
   await sendMessage(chatId,
     `📋 *Confirma este agendamento?*\n${linhas}\n\n👤 ${d.nome}\n📞 ${d.telefone}\n${d.pago ? `💰 pago R$${d.pago} (total)` : "🔖 pré-reserva"}\n\n` +
@@ -1562,6 +1575,8 @@ client.on('message', async (msg) => {
             for (const r of conversa.reservas) {
               const { inicio, fim } = montarDatas(r);
               r.inicio = inicio; r.fim = fim;
+              const alertas = await avisosInteresse({ ...r, inicio, fim, nome: d.nome, telefone: d.telefone });
+              if (alertas.length) await sendMessage(chatId, alertas.join("\n"));
               const conflito = await horarioOcupado(r.calId, r.estudio, inicio, fim);
               if (conflito) {
                 const ci = new Date(conflito.start.dateTime || conflito.start.date);
